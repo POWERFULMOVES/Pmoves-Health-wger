@@ -14,9 +14,10 @@ Usage:
 Connected Models:
     - WorkoutLog: Workout session completion events
     - UserProfile: User profile updates
-    - WeightEntry: Body weight measurements
-    - Measurement: Body measurements (chest, waist, etc.)
-    - BodyFat: Body fat percentage measurements
+    - Measurement: Body measurements (chest, waist, etc.). Body weight is a
+      Measurement too: upstream wger removed wger.weight.models.WeightEntry and
+      stores weight in the user's official ``body_weight`` category, so a body
+      weight entry is published as metric_type="weight" in kg, as before.
 
 Environment Variables:
     WGER_ENABLE_NATS: Enable/disable NATS publishing (default: true)
@@ -30,9 +31,9 @@ from django.dispatch import receiver
 from django.contrib.auth import get_user_model
 
 from wger.core.models import UserProfile
-from wger.weight.models import WeightEntry
 from wger.manager.models import WorkoutLog, WorkoutSession
 from wger.measurements.models import Measurement
+from wger.measurements.models.category import MetricType
 
 from .nats_publisher import sync_publish_metric_update, sync_publish_workout_completed
 
@@ -45,7 +46,6 @@ User = get_user_model()
 __all__ = [
     'workout_completed_handler',
     'user_profile_handler',
-    'weight_entry_handler',
     'measurement_handler',
     'workout_session_handler',
 ]
@@ -114,15 +114,16 @@ def workout_session_handler(sender, instance, created, **kwargs):
         created: True if new instance, False if update
     """
     try:
-        # Calculate duration from time_start and time_end
+        # Upstream replaced date/time_start/time_end with the two datetimes
+        # datetime_start (always set) and datetime_end (null while the session
+        # is still open, in which case there is no duration yet).
+        start = instance.datetime_start
+        end = instance.datetime_end
         duration_seconds = 0
-        if instance.time_start and instance.time_end:
-            start_dt = datetime.combine(instance.date or datetime.now().date(), instance.time_start)
-            end_dt = datetime.combine(instance.date or datetime.now().date(), instance.time_end)
-            duration_seconds = max(0, int((end_dt - start_dt).total_seconds()))
+        if start and end:
+            duration_seconds = max(0, int((end - start).total_seconds()))
 
-        # Get session date
-        session_date = instance.date.isoformat() if instance.date else datetime.now().isoformat()
+        session_date = start.isoformat() if start else datetime.now().isoformat()
 
         # Publish session completion
         success = sync_publish_workout_completed(
@@ -134,6 +135,7 @@ def workout_session_handler(sender, instance, created, **kwargs):
             metadata={
                 "workout_session_id": str(instance.id),
                 "session_type": "session",
+                "in_progress": end is None,
                 "impression": instance.impression if instance.impression else None,
                 "notes": instance.notes if instance.notes else None,
             }
@@ -144,40 +146,6 @@ def workout_session_handler(sender, instance, created, **kwargs):
 
     except Exception as e:
         logger.error(f"Failed to publish workout session event: {e}")
-
-
-@receiver(post_save, sender=WeightEntry)
-def weight_entry_handler(sender, instance, created, **kwargs):
-    """
-    Publish weight measurement update to NATS.
-
-    Triggered when a weight entry is created or updated.
-
-    Args:
-        sender: WeightEntry model class
-        instance: WeightEntry instance that was saved
-        created: True if new instance, False if update
-    """
-    try:
-        weight_kg = instance.weight
-        entry_date = instance.date.isoformat() if instance.date else datetime.now().isoformat()
-
-        success = sync_publish_metric_update(
-            user_id=instance.user.id,
-            metric_type="weight",
-            value=weight_kg,
-            unit="kg",
-            metadata={
-                "weight_entry_id": str(instance.id),
-                "date": entry_date,
-            }
-        )
-
-        if success:
-            logger.info(f"Published weight update for user {instance.user.id}: {weight_kg} kg")
-
-    except Exception as e:
-        logger.error(f"Failed to publish weight update event: {e}")
 
 
 @receiver(post_save, sender=Measurement)
@@ -203,6 +171,25 @@ def measurement_handler(sender, instance, created, **kwargs):
 
         category_name = instance.category.name if instance.category else "unknown"
 
+        if instance.category.metric_type == MetricType.BODY_WEIGHT:
+            # The former WeightEntry event, now sourced from the measurement
+            # that replaced it. Values are stored in kg or lb per entry, so
+            # convert instead of assuming kg.
+            weight_kg = float(instance.value_in('kg'))
+            success = sync_publish_metric_update(
+                user_id=user_id,
+                metric_type="weight",
+                value=weight_kg,
+                unit="kg",
+                metadata={
+                    "measurement_id": str(instance.id),
+                    "date": measurement_date,
+                },
+            )
+            if success:
+                logger.info(f"Published weight update for user {user_id}: {weight_kg} kg")
+            return
+
         success = sync_publish_metric_update(
             user_id=user_id,
             metric_type="measurement",
@@ -210,7 +197,8 @@ def measurement_handler(sender, instance, created, **kwargs):
                 "category": category_name,
                 "value": float(instance.value) if instance.value else 0,
             },
-            unit=getattr(instance.category, 'unit', 'cm') if instance.category else "cm",
+            # Per-entry unit (extra_data) with the category unit as fallback
+            unit=instance.unit,
             metadata={
                 "measurement_id": str(instance.id),
                 "date": measurement_date,
