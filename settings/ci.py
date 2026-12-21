@@ -18,6 +18,8 @@
 import environ
 
 # wger
+from wger.utils.constants import DOWNLOAD_INGREDIENT_NONE
+
 from .settings_global import *
 
 env = environ.Env()
@@ -47,6 +49,8 @@ WGER_SETTINGS['ALLOW_GUEST_USERS'] = True
 WGER_SETTINGS['ALLOW_UPLOAD_VIDEOS'] = False
 WGER_SETTINGS['MIN_ACCOUNT_AGE_TO_TRUST'] = 21  # in days
 WGER_SETTINGS['EXERCISE_CACHE_TTL'] = 3600  # in seconds
+# No ingredient images from the internet
+WGER_SETTINGS['DOWNLOAD_INGREDIENTS_FROM'] = DOWNLOAD_INGREDIENT_NONE
 
 DATABASES = {
     'default': {
@@ -67,6 +71,8 @@ SECRET_KEY = '61fxc$k%9nj!be-_up9%xzm(z)9l7$h33b1!@bf9581=c-03%p'
 RECAPTCHA_PUBLIC_KEY = ''
 RECAPTCHA_PRIVATE_KEY = ''
 USE_RECAPTCHA = False
+
+WGER_SETTINGS['CAPTCHA_PROVIDER'] = 'none'
 
 # Test-only RSA keypair for JWT, safe to commit.
 JWT_PRIVATE_KEY = (

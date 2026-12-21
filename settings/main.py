@@ -102,6 +102,8 @@ JWT_PUBLIC_KEY = env.str('JWT_PUBLIC_KEY', '')
 JWT_PRIVATE_KEY = env.str('JWT_PRIVATE_KEY', '')
 POWERSYNC_URL_PATH = env.str('POWERSYNC_URL_PATH', 'ps')
 POWERSYNC_URL = env.str('POWERSYNC_URL', '')
+POWERSYNC_TOKEN_LIFETIME = env.int('POWERSYNC_TOKEN_LIFETIME', 600)
+WGER_REQUEST_TIMEOUT = env.int('WGER_REQUEST_TIMEOUT', 60)
 if not DEBUG and any(
     key and hashlib.sha256(key.encode()).hexdigest() in _DEFAULT_JWT_KEY_HASHES
     for key in (JWT_PUBLIC_KEY, JWT_PRIVATE_KEY)
@@ -120,11 +122,20 @@ if not DEBUG and not (JWT_PRIVATE_KEY and JWT_PUBLIC_KEY):
         stacklevel=1,
     )
 
+# Signing key for the OAuth2/OIDC provider, in PEM format. Only needed to act as
+# an identity provider, so no warning when it is unset. Newlines can be written
+# as "\n" in the environment.
+IDP_OIDC_PRIVATE_KEY = env.str('IDP_OIDC_PRIVATE_KEY', '', multiline=True)
+
 
 # Your reCaptcha keys
 RECAPTCHA_PUBLIC_KEY = env.str('RECAPTCHA_PUBLIC_KEY', '')
 RECAPTCHA_PRIVATE_KEY = env.str('RECAPTCHA_PRIVATE_KEY', '')
 RECAPTCHA_REQUIRED_SCORE = env.float('RECAPTCHA_REQUIRED_SCORE', 0.75)
+
+# Your Cloudflare Turnstile keys
+TURNSTILE_SITE_KEY = env.str('TURNSTILE_SITE_KEY', '')
+TURNSTILE_SECRET_KEY = env.str('TURNSTILE_SECRET_KEY', '')
 
 # The site's URL (e.g. http://www.my-local-gym.com or http://localhost:8000)
 # This is needed for uploaded files and images (exercise images, etc.) to be
@@ -185,13 +196,27 @@ WGER_SETTINGS['SYNC_INGREDIENTS_DUMP_URL'] = env.str(
     'https://wger.de/media/ingredients/ingredients.jsonl.gz',
 )
 WGER_SETTINGS['SYNC_OFF_DAILY_DELTA_CELERY'] = env.bool('SYNC_OFF_DAILY_DELTA_CELERY', False)
+WGER_SETTINGS['UPDATE_INGREDIENT_STATS_CELERY'] = env.bool('UPDATE_INGREDIENT_STATS_CELERY', False)
+WGER_SETTINGS['INGREDIENT_SEARCH_GLOBAL_SCORE'] = env.bool('INGREDIENT_SEARCH_GLOBAL_SCORE', False)
 WGER_SETTINGS['EXPORT_INGREDIENTS_BULK_CELERY'] = env.bool('EXPORT_INGREDIENTS_BULK_CELERY', False)
+# CAPTCHA_PROVIDER: 'recaptcha', 'turnstile', or 'none'
+WGER_SETTINGS['CAPTCHA_PROVIDER'] = env.str('CAPTCHA_PROVIDER', 'none')
+# Deprecated, USE_RECAPTCHA=True still means CAPTCHA_PROVIDER=recaptcha
 WGER_SETTINGS['USE_RECAPTCHA'] = env.bool('USE_RECAPTCHA', False)
 WGER_SETTINGS['USE_CELERY'] = env.bool('USE_CELERY', False)
 WGER_SETTINGS['CACHE_API_EXERCISES_CELERY'] = env.bool('CACHE_API_EXERCISES_CELERY', False)
 WGER_SETTINGS['CACHE_API_EXERCISES_CELERY_FORCE_UPDATE'] = env.bool(
     'CACHE_API_EXERCISES_CELERY_FORCE_UPDATE', False
 )
+
+# Let a worker do the SMTP round trip, it would otherwise happen inside the
+# request that triggered the email (registration, password reset, ...)
+EMAIL_DELIVERY_BACKEND = EMAIL_BACKEND
+if WGER_SETTINGS['USE_CELERY']:
+    EMAIL_BACKEND = 'wger.core.mail.CeleryEmailBackend'
+
+WGER_SHOW_APP_STORE_LINKS = env.bool('WGER_SHOW_APP_STORE_LINKS', True)
+WGER_MAX_SESSION_LENGTH_HOURS = env.int('WGER_MAX_SESSION_LENGTH_HOURS', 5)
 
 #
 # Auth Proxy Authentication
@@ -320,7 +345,10 @@ LOGGING = {
     'disable_existing_loggers': False,
     'formatters': {
         'simple': {
-            'format': 'level={levelname} ts={asctime} module={module} path={pathname} line={lineno} message={message}',
+            'format': (
+                'level={levelname} ts={asctime} module={module} '
+                'path={pathname} line={lineno} message={message}'
+            ),
             'style': '{',
         },
     },
@@ -377,6 +405,7 @@ if USE_S3_MEDIA_FILES or USE_S3_STATIC_FILES:
         f'{AWS_STORAGE_BUCKET_NAME}.{AWS_S3_REGION_NAME}.{AWS_S3_DOMAIN}',
     )
     AWS_QUERYSTRING_AUTH = False
+    AWS_DEFAULT_ACL = env.str('AWS_DEFAULT_ACL', None)
 
     if USE_S3_MEDIA_FILES:
         STORAGES['default'] = {

@@ -6,7 +6,7 @@ model saves for workouts, measurements, and user profiles.
 """
 
 import pytest
-from datetime import datetime, date, time
+from datetime import datetime, date
 from unittest.mock import MagicMock, patch
 
 
@@ -69,9 +69,9 @@ class TestWorkoutSignals:
             instance.id = 1
             instance.user.id = 42
             instance.routine_id = 10
-            instance.date = date.today()
-            instance.time_start = time(9, 0)
-            instance.time_end = time(9, 45)
+            # Upstream replaced date/time_start/time_end with datetimes
+            instance.datetime_start = datetime(2026, 12, 21, 9, 0)
+            instance.datetime_end = datetime(2026, 12, 21, 9, 45)
             instance.impression = 'good'
             instance.notes = 'Great session'
 
@@ -89,24 +89,30 @@ class TestWorkoutSignals:
 class TestWeightSignals:
     """Test Django signal handlers for weight tracking."""
 
-    def test_weight_entry_save_triggers_nats_publish(self):
-        """Test saving WeightEntry triggers NATS metric update."""
+    def test_body_weight_measurement_publishes_weight_event(self):
+        """Upstream removed WeightEntry; body weight is a Measurement in the
+        official body_weight category and still publishes metric_type=weight."""
         with patch(
             'wger.observability.signals.sync_publish_metric_update'
         ) as mock_publish:
             mock_publish.return_value = True
 
-            from wger.observability.signals import weight_entry_handler
+            from decimal import Decimal
+            from wger.observability.signals import measurement_handler
 
             instance = MagicMock()
             instance.id = 1
-            instance.user.id = 42
-            instance.weight = 75.5
-            instance.date = date.today()
+            instance.category.user_id = 42
+            instance.category.name = 'Body weight'
+            instance.category.metric_type = 'body_weight'
+            instance.value_in.return_value = Decimal('75.50')
+            instance.date = datetime(2026, 12, 21, 8, 0)
 
-            weight_entry_handler(
+            measurement_handler(
                 sender=MagicMock(), instance=instance, created=True
             )
+
+            instance.value_in.assert_called_once_with('kg')
 
             mock_publish.assert_called_once()
             call_kwargs = mock_publish.call_args[1]
@@ -135,6 +141,8 @@ class TestMeasurementSignals:
             instance.category.user_id = 42
             instance.category.name = 'Chest'
             instance.category.unit = 'cm'
+            instance.category.metric_type = 'custom'
+            instance.unit = 'cm'
             instance.value = 100.5
             instance.date = date.today()
             instance.notes = ''

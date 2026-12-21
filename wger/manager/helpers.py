@@ -14,7 +14,7 @@
 # along with Workout Manager.  If not, see <http://www.gnu.org/licenses/>.
 
 # Standard Library
-from decimal import Decimal
+from xml.sax.saxutils import escape
 
 # Django
 from django.core.cache import cache
@@ -74,10 +74,11 @@ def render_workout_day(
     set_count = 1
     day_markers.append(len(data))
 
+    day_name = _('Rest day') if day_data.day.is_rest else day_data.day.name
     data.append(
         [
             Paragraph(
-                f'<para align="center">{_("Rest day") if day_data.day.is_rest else day_data.day.name}</para>',
+                f'<para align="center">{escape(day_name)}</para>',
                 styleSheet['SubHeader'],
             )
         ]
@@ -102,7 +103,9 @@ def render_workout_day(
             group_exercise_marker[slot_count]['end'] = len(data)
 
             # Process the settings
-            slot_entries_out = [Paragraph(slot_set.text_repr, styleSheet['Small'], bulletText='')]
+            slot_entries_out = [
+                Paragraph(escape(slot_set.text_repr), styleSheet['Small'], bulletText='')
+            ]
 
             # Add the exercise's main image
             # image = Paragraph('', styleSheet['Small'])
@@ -121,7 +124,7 @@ def render_workout_day(
 
             # Put the name and images and comments together
             exercise_content = [
-                Paragraph(exercise.get_translation().name, styleSheet['Small']),
+                Paragraph(escape(exercise.get_translation().name), styleSheet['Small']),
                 # image,
             ]
 
@@ -201,12 +204,3 @@ def reset_routine_cache(instance: Routine, structure: bool = True):
             for slot in day.slots.all():
                 for entry in slot.entries.all():
                     cache.delete(CacheKeyMapper.slot_entry_configs_key(entry.id))
-
-
-def brzycki_one_rm(weight: float | None, reps: float | None) -> Decimal:
-    return Decimal(weight) / (Decimal(1.0278) - Decimal(0.0278) * Decimal(reps))
-
-
-def brzycki_intensity(weight, reps) -> Decimal:
-    one_rm = brzycki_one_rm(weight, reps)
-    return Decimal(weight / one_rm if one_rm != 0 else 0)

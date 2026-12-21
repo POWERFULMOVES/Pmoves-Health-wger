@@ -21,11 +21,17 @@ from django.db import (
     IntegrityError,
     OperationalError,
 )
+from django.test import (
+    SimpleTestCase,
+    override_settings,
+)
 
 # Third Party
+import jwt
 from rest_framework import status
 
 # wger
+from wger.core.api.powersync import create_token
 from wger.core.models import UserProfile
 from wger.core.tests import powersync_base_test
 
@@ -80,15 +86,19 @@ class UserProfilePowerSyncTestCase(
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
 
     def test_unexpected_error_is_retryable(self):
-        """An unclassified exception returns 5xx, not a silent 200 drop."""
+        """An unclassified exception is logged and returns 5xx, not a silent 200 drop."""
         self.authenticate()
-        with mock.patch(
-            'wger.utils.powersync.PowerSyncHandler.dispatch',
-            side_effect=RuntimeError('boom'),
+        with (
+            mock.patch(
+                'wger.utils.powersync.PowerSyncHandler.dispatch',
+                side_effect=RuntimeError('boom'),
+            ),
+            self.assertLogs('wger.core.api.views', 'ERROR') as logs,
         ):
             response = self.push('PATCH', {'id': self.pk_owned, 'weight_unit': 'lb'})
 
         self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertIn('core_userprofile', logs.output[0])
 
     def test_raised_validation_error_is_permanent(self):
         """A ValidationError escaping save() is a permanent 200 reject, not a retry."""
@@ -113,3 +123,19 @@ class UserProfilePowerSyncTestCase(
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json().get('error'), 'Validation failed')
+
+
+class PowerSyncTokenLifetimeTestCase(SimpleTestCase):
+    """Lifetime of the JWT handed to the sync service"""
+
+    @staticmethod
+    def lifetime():
+        claims = jwt.decode(create_token(1), options={'verify_signature': False})
+        return claims['exp'] - claims['iat']
+
+    def test_default(self):
+        self.assertEqual(self.lifetime(), 600)
+
+    @override_settings(POWERSYNC_TOKEN_LIFETIME=120)
+    def test_configured(self):
+        self.assertEqual(self.lifetime(), 120)

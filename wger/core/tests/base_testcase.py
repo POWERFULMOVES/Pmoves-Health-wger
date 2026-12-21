@@ -15,13 +15,16 @@
 # Standard Library
 import decimal
 import logging
-import os
 import pathlib
+from unittest import skipUnless
 
 # Django
-from django.conf import settings
 from django.core.cache import cache
-from django.test import TestCase
+from django.db import connection
+from django.test import (
+    TestCase,
+    tag,
+)
 from django.urls import (
     NoReverseMatch,
     reverse,
@@ -33,6 +36,14 @@ from wger.utils.constants import TWOPLACES
 
 
 STATUS_CODES_FAIL = (302, 403, 404)
+
+
+def requires_postgres(cls):
+    """
+    Tags the test for the PostgreSQL CI job (`--tag postgres`) and skips it on
+    other databases
+    """
+    return tag('postgres')(skipUnless(connection.vendor == 'postgresql', 'needs PostgreSQL')(cls))
 
 
 def get_reverse(url, kwargs=None):
@@ -62,6 +73,23 @@ def get_user_list(users):
         return [users]
 
 
+def get_field_snapshot(entry) -> dict:
+    """
+    Helper function that returns the field values of a model instance
+
+    Comparing two model instances only compares their PKs, so the values have
+    to be read out to detect that an object was modified.
+    """
+    snapshot = {
+        field.attname: getattr(entry, field.attname) for field in entry._meta.concrete_fields
+    }
+
+    for field in entry._meta.many_to_many:
+        snapshot[field.name] = set(getattr(entry, field.name).values_list('pk', flat=True))
+
+    return snapshot
+
+
 def delete_testcase_add_methods(cls):
     """
     Helper function that dynamically adds test methods.
@@ -74,16 +102,17 @@ def delete_testcase_add_methods(cls):
     """
 
     for user in get_user_list(cls.user_fail):
-
-        def test_unauthorized(self):
+        # The user is bound as a default argument, a closure over the loop
+        # variable would make every method use the last user
+        def test_unauthorized(self, user=user):
             self.user_login(user)
-            self.delete_object(fail=False)
+            self.delete_object(fail=True)
 
         setattr(cls, f'test_unauthorized_{user}', test_unauthorized)
 
     for user in get_user_list(cls.user_success):
 
-        def test_authorized(self):
+        def test_authorized(self, user=user):
             self.user_login(user)
             self.delete_object(fail=False)
 
@@ -115,7 +144,6 @@ class BaseTestCase:
         'test-gym-user-documents',
         'test-contracts',
         'test-apikeys',
-        'test-weight-data',
         'test-equipment',
         'test-categories',
         'test-muscles',
@@ -137,31 +165,18 @@ class BaseTestCase:
 
     def setUp(self):
         """
-        Overwrite some of Django's settings here
-        """
+        Set the locale and silence INFO logs for the duration of the test
 
-        # Don't check reCaptcha's entries
-        os.environ['RECAPTCHA_TESTING'] = 'True'
+        Axes and Celery are off in the test settings.
+        """
 
         # Explicitly set the locale to en, otherwise the CI might make problems
         activate('en')
 
-        # Set logging level
         logging.disable(logging.INFO)
-
-        # Disable django-axes
-        # https://django-axes.readthedocs.io/en/latest/3_usage.html#authenticating-users
-        settings.AXES_ENABLED = False
-
-        settings.WGER_SETTINGS['DOWNLOAD_INGREDIENTS_FROM'] = False
-        settings.WGER_SETTINGS['USE_CELERY'] = False
+        self.addCleanup(logging.disable, logging.NOTSET)
 
     def tearDown(self):
-        """
-        Reset settings
-        """
-
-        # del os.environ['RECAPTCHA_TESTING']
         cache.clear()
 
 
@@ -347,10 +362,10 @@ class WgerEditTestCase(WgerTestCase):
         # Fetch the edit page
         response = self.client.get(get_reverse(self.url, kwargs={'pk': self.pk}))
         entry_before = self.object_class.objects.get(pk=self.pk)
+        values_before = get_field_snapshot(entry_before)
 
         if fail:
             self.assertIn(response.status_code, STATUS_CODES_FAIL)
-            self.assertTemplateUsed('login.html')
 
         else:
             self.assertEqual(response.status_code, 200)
@@ -372,8 +387,10 @@ class WgerEditTestCase(WgerTestCase):
         # Check the results
         if fail:
             self.assertIn(response.status_code, STATUS_CODES_FAIL)
-            self.assertTemplateUsed('login.html')
-            self.assertEqual(entry_before, entry_after)
+
+            # A successful POST also redirects, so the status code alone proves
+            # nothing. The object itself must be unchanged.
+            self.assertEqual(values_before, get_field_snapshot(entry_after))
 
         else:
             self.assertEqual(response.status_code, 302)

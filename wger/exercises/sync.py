@@ -63,6 +63,7 @@ from wger.utils.requests import (
     get_all_paginated,
     get_paginated,
     wger_headers,
+    wger_request_timeout,
 )
 from wger.utils.url import make_uri
 
@@ -411,7 +412,9 @@ def download_exercise_images(
             image.save()
         except ExerciseImage.DoesNotExist:
             print_fn('    Image not found in local DB, creating now...')
-            retrieved_image = requests.get(image_data['image'], headers=headers)
+            retrieved_image = requests.get(
+                image_data['image'], headers=headers, timeout=wger_request_timeout()
+            )
             try:
                 ExerciseImage.from_json(exercise, retrieved_image, image_data)
             except ValidationError as e:
@@ -462,7 +465,9 @@ def download_exercise_videos(
 
         # Save the downloaded video
         # http://stackoverflow.com/questions/1308386/programmatically-saving-image-to-
-        retrieved_video = requests.get(video_data['video'], headers=headers)
+        retrieved_video = requests.get(
+            video_data['video'], headers=headers, timeout=wger_request_timeout()
+        )
 
         # Temporary files on Windows don't support the delete attribute
         if os.name == 'nt':
@@ -472,17 +477,14 @@ def download_exercise_videos(
         img_temp.write(retrieved_video.content)
         img_temp.flush()
 
-        # Validate file
-        video_file = File(img_temp)
+        # Validate file, the extension check needs the remote name
+        video_file = File(img_temp, name=os.path.basename(video_data['video']))
         try:
             validate_video(video_file)
         except ValidationError as e:
             print_fn(style_fn(f'    invalid video, skipping: {"; ".join(e.messages)}'))
             continue
 
-        video.video.save(
-            os.path.basename(os.path.basename(video_data['video'])),
-            video_file,
-        )
+        video.video.save(video_file.name, video_file)
         video.save()
         print_fn(style_fn('    saved successfully'))

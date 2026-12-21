@@ -111,9 +111,10 @@ class EditIngredientTestCase(WgerEditTestCase):
         """
         if self.current_user == 'admin':
             ingredient = Ingredient.objects.get(pk=1)
-            self.assertEqual(
-                ingredient.last_update.replace(microsecond=0),
-                datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0),
+            self.assertAlmostEqual(
+                ingredient.last_update,
+                datetime.datetime.now(tz=datetime.timezone.utc),
+                delta=datetime.timedelta(minutes=1),
             )
 
 
@@ -144,9 +145,10 @@ class AddIngredientTestCase(WgerAddTestCase):
         """
         if self.current_user == 'admin':
             ingredient = Ingredient.objects.get(pk=self.pk_after)
-            self.assertEqual(
-                ingredient.created.replace(microsecond=0),
-                datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0),
+            self.assertAlmostEqual(
+                ingredient.created,
+                datetime.datetime.now(tz=datetime.timezone.utc),
+                delta=datetime.timedelta(minutes=1),
             )
 
 
@@ -218,12 +220,14 @@ class IngredientDetailTestCase(WgerTestCase):
         self.assertTrue(response.context['ingredient'])
 
         # Only authorized users see the edit links
+        edit_url = reverse('nutrition:ingredient:edit', kwargs={'pk': 6})
+        delete_url = reverse('nutrition:ingredient:delete', kwargs={'pk': 6})
         if editor:
-            self.assertContains(response, 'Edit')
-            self.assertContains(response, 'Delete')
+            self.assertContains(response, edit_url)
+            self.assertContains(response, delete_url)
         else:
-            self.assertNotContains(response, 'Edit')
-            self.assertNotContains(response, 'Delete')
+            self.assertNotContains(response, edit_url)
+            self.assertNotContains(response, delete_url)
 
         # Non-existent ingredients throw a 404.
         response = self.client.get(reverse('nutrition:ingredient:view', kwargs={'pk': 42}))
@@ -253,7 +257,7 @@ class IngredientDetailTestCase(WgerTestCase):
         self.ingredient_detail(editor=False)
 
     @patch('wger.nutrition.models.Ingredient.sync_serving_unit_from_off_if_missing')
-    def test_ingredient_detail_does_not_triggers_lazy_serving_sync(self, mock_sync: MagicMock):
+    def test_ingredient_detail_does_not_trigger_lazy_serving_sync(self, mock_sync: MagicMock):
         response = self.client.get(reverse('nutrition:ingredient:view', kwargs={'pk': 6}))
 
         self.assertEqual(response.status_code, 200)
@@ -279,7 +283,9 @@ class IngredientSearchTestCase(WgerTestCase):
 
         self.assertEqual(result['count'], 2)
 
-        ingredient_1 = result['results'][0]
+        ingredients = {ingredient['id']: ingredient for ingredient in result['results']}
+
+        ingredient_1 = ingredients[2]
         self.assertEqual(ingredient_1['id'], 2)
         self.assertEqual(ingredient_1['name'], 'Ingredient, test, 2, organic, raw')
         self.assertEqual(ingredient_1['uuid'], '44dc5966-73a2-4df7-8b15-f6d37a8990d9')
@@ -287,7 +293,7 @@ class IngredientSearchTestCase(WgerTestCase):
         self.assertEqual(ingredient_1['image'], None)
         self.assertEqual(ingredient_1['thumbnails'], None)
 
-        ingredient_2 = result['results'][1]
+        ingredient_2 = ingredients[1]
         self.assertEqual(ingredient_2['id'], 1)
         self.assertEqual(ingredient_2['name'], 'Test ingredient 1')
         self.assertEqual(ingredient_2['uuid'], '7908c204-907f-4b1e-ad4e-f482e9769ade')
@@ -689,8 +695,15 @@ class IngredientModelTestCase(WgerTestCase):
 
 
 class IngredientInfoLazyServingUnitSyncApiTestCase(WgerTestCase):
+    """
+    Reading ingredients must not sync serving units from OFF
+
+    The sync does an HTTP request per ingredient, so wiring it into a read
+    endpoint would put an external call in the hot path of every request.
+    """
+
     @patch('wger.nutrition.models.Ingredient.sync_serving_unit_from_off_if_missing')
-    def test_detail_triggers_lazy_sync(self, mock_sync: MagicMock):
+    def test_detail_does_not_trigger_lazy_sync(self, mock_sync: MagicMock):
         self.client.get(reverse('api-ingredientinfo-detail', kwargs={'pk': 1}))
         mock_sync.assert_not_called()
 

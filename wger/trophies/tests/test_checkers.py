@@ -18,12 +18,18 @@ from decimal import Decimal
 
 # Django
 from django.contrib.auth.models import User
+from django.utils import timezone
 
 # wger
 from wger.core.tests.base_testcase import WgerTestCase
 from wger.exercises.models.base import Exercise
 from wger.exercises.models.category import ExerciseCategory
+from wger.manager.consts import (
+    REP_UNIT_SECONDS,
+    WEIGHT_UNIT_LB,
+)
 from wger.manager.models.log import WorkoutLog
+from wger.manager.models.session import WorkoutSession
 from wger.trophies.checkers.date_based import DateBasedChecker
 from wger.trophies.checkers.inactivity_return import InactivityReturnChecker
 from wger.trophies.checkers.personal_record import PersonalRecordChecker
@@ -35,6 +41,7 @@ from wger.trophies.checkers.workout_count_based import WorkoutCountBasedChecker
 from wger.trophies.models import (
     Trophy,
     UserStatistics,
+    UserTrophy,
 )
 
 
@@ -385,6 +392,48 @@ class TimeBasedCheckerTestCase(WgerTestCase):
         checker = TimeBasedChecker(self.user, trophy, {'before': '06:00'})
         self.assertFalse(checker.check())
 
+    def test_workout_at_the_limit_does_not_count(self):
+        """A workout exactly at the 'before' or 'after' time does not earn the trophy"""
+        self.stats.earliest_workout_time = datetime.time(6, 0)
+        self.stats.latest_workout_time = datetime.time(21, 0)
+        self.stats.save()
+
+        trophy = Trophy.objects.create(name='Time', trophy_type=Trophy.TYPE_TIME)
+        self.assertFalse(TimeBasedChecker(self.user, trophy, {'before': '06:00'}).check())
+        self.assertFalse(TimeBasedChecker(self.user, trophy, {'after': '21:00'}).check())
+
+    def test_invalid_params_never_achieve(self):
+        """Missing or malformed times make the check fail instead of raising"""
+        self.stats.earliest_workout_time = datetime.time(0, 1)
+        self.stats.latest_workout_time = datetime.time(23, 59)
+        self.stats.save()
+
+        trophy = Trophy.objects.create(name='Time', trophy_type=Trophy.TYPE_TIME)
+        for params in (
+            {},
+            {'before': 'early'},
+            {'before': '25:00'},
+            {'after': None, 'before': None},
+            {'after': 2100},
+            {'before': '06:00', 'after': 'late'},
+        ):
+            with self.subTest(params=params):
+                checker = TimeBasedChecker(self.user, trophy, params)
+                self.assertFalse(checker.validate_params())
+                self.assertFalse(checker.check())
+                self.assertEqual(checker.get_progress(), 0.0)
+
+    def test_progress_is_binary(self):
+        """Progress is 100 once achieved and 0 before"""
+        trophy = Trophy.objects.create(name='Time', trophy_type=Trophy.TYPE_TIME)
+        checker = TimeBasedChecker(self.user, trophy, {'before': '06:00'})
+        self.assertEqual(checker.get_progress(), 0.0)
+
+        self.stats.earliest_workout_time = datetime.time(5, 59)
+        self.stats.save()
+        checker = TimeBasedChecker(self.user, trophy, {'before': '06:00'})
+        self.assertEqual(checker.get_progress(), 100.0)
+
 
 class DateBasedCheckerTestCase(WgerTestCase):
     """
@@ -431,6 +480,49 @@ class DateBasedCheckerTestCase(WgerTestCase):
 
         checker = DateBasedChecker(self.user, self.trophy, {'month': 1, 'day': 1})
         self.assertEqual(checker.get_progress(), 100.0)
+
+    def test_check_other_date_achieved(self):
+        """Dates other than Jan 1st are looked up in the sessions"""
+
+        WorkoutSession.objects.create(
+            user=self.user,
+            datetime_start=timezone.make_aware(datetime.datetime(2024, 12, 24, 12, 0)),
+        )
+
+        checker = DateBasedChecker(self.user, self.trophy, {'month': 12, 'day': 24})
+        self.assertTrue(checker.check())
+
+    def test_check_other_date_not_achieved(self):
+        """No session on that day means the trophy is not achieved"""
+
+        WorkoutSession.objects.create(
+            user=self.user,
+            datetime_start=timezone.make_aware(datetime.datetime(2024, 12, 23, 12, 0)),
+        )
+
+        checker = DateBasedChecker(self.user, self.trophy, {'month': 12, 'day': 24})
+        self.assertFalse(checker.check())
+
+    def test_invalid_params_never_achieve(self):
+        """Missing, non-integer or out-of-range month and day make the check fail"""
+        self.stats.worked_out_jan_1 = True
+        self.stats.save()
+
+        for params in (
+            {},
+            {'month': 1},
+            {'day': 1},
+            {'month': '1', 'day': 1},
+            {'month': 1, 'day': '1'},
+            {'month': 0, 'day': 1},
+            {'month': 13, 'day': 1},
+            {'month': 1, 'day': 0},
+            {'month': 1, 'day': 32},
+        ):
+            with self.subTest(params=params):
+                checker = DateBasedChecker(self.user, self.trophy, params)
+                self.assertFalse(checker.validate_params())
+                self.assertFalse(checker.check())
 
 
 class InactivityReturnCheckerTestCase(WgerTestCase):
@@ -490,6 +582,27 @@ class InactivityReturnCheckerTestCase(WgerTestCase):
         checker = InactivityReturnChecker(self.user, self.trophy, {'inactive_days': 30})
         self.assertEqual(checker.get_progress(), 100.0)
 
+    def test_invalid_params_never_achieve(self):
+        """A missing, non-integer or non-positive number of days makes the check fail"""
+        self.stats.last_inactive_date = datetime.date.today() - datetime.timedelta(days=35)
+        self.stats.last_workout_date = datetime.date.today()
+        self.stats.save()
+
+        for params in ({}, {'inactive_days': '30'}, {'inactive_days': 0}, {'inactive_days': -5}):
+            with self.subTest(params=params):
+                checker = InactivityReturnChecker(self.user, self.trophy, params)
+                self.assertFalse(checker.validate_params())
+                self.assertFalse(checker.check())
+
+    def test_workout_before_inactive_date_is_no_return(self):
+        """The last workout has to be after the recorded inactive date"""
+        self.stats.last_inactive_date = datetime.date.today() - datetime.timedelta(days=5)
+        self.stats.last_workout_date = datetime.date.today() - datetime.timedelta(days=40)
+        self.stats.save()
+
+        checker = InactivityReturnChecker(self.user, self.trophy, {'inactive_days': 30})
+        self.assertFalse(checker.check())
+
 
 class PersonalRecordCheckerTestCase(WgerTestCase):
     def setUp(self):
@@ -522,10 +635,21 @@ class PersonalRecordCheckerTestCase(WgerTestCase):
         context = checker.get_context_data()
         self.assertIsNotNone(context)
 
+    def award_pr_trophy(self, checker: PersonalRecordChecker):
+        """
+        Awards the PR trophy, like the signal handler does after a positive check
+        """
+        UserTrophy.objects.create(
+            user=self.user,
+            trophy=self.trophy,
+            context_data=checker.get_context_data(),
+        )
+
     def test_improvement_detected_and_context_values(self):
         log1 = WorkoutLog(user=self.user, exercise=self.exercise, repetitions=10, weight=100)
         checker1 = PersonalRecordChecker(self.user, self.trophy, {'log': log1})
         self.assertTrue(checker1.check())
+        self.award_pr_trophy(checker1)
 
         log2 = WorkoutLog(user=self.user, exercise=self.exercise, repetitions=10, weight=110)
         checker2 = PersonalRecordChecker(self.user, self.trophy, {'log': log2})
@@ -534,10 +658,11 @@ class PersonalRecordCheckerTestCase(WgerTestCase):
         context = checker2.get_context_data()
         self.assertIsNotNone(context)
 
-    def no_award_if_not_an_improvement(self):
+    def test_no_award_if_not_an_improvement(self):
         log1 = WorkoutLog(user=self.user, exercise=self.exercise, repetitions=10, weight=100)
         checker1 = PersonalRecordChecker(self.user, self.trophy, {'log': log1})
         self.assertTrue(checker1.check())
+        self.award_pr_trophy(checker1)
 
         # lower weight
         log2 = WorkoutLog(user=self.user, exercise=self.exercise, repetitions=10, weight=90)
@@ -598,3 +723,56 @@ class PersonalRecordCheckerTestCase(WgerTestCase):
         checker = PersonalRecordChecker(self.user, self.trophy, {'log': log})
         with self.assertRaises(ValueError):
             checker._estimate_one_rep_max()
+
+    def test_estimate_of_lb_log_is_in_kg(self):
+        """The estimate of a set logged in lb is stored in kg"""
+        log = WorkoutLog(
+            user=self.user,
+            exercise=self.exercise,
+            repetitions=1,
+            weight=225,
+            weight_unit_id=WEIGHT_UNIT_LB,
+        )
+        checker = PersonalRecordChecker(self.user, self.trophy, {'log': log})
+
+        self.assertEqual(checker._estimate_one_rep_max(), 102.06)
+
+    def test_lb_log_compared_in_kg(self):
+        """A set in lb beats a kg record only if it is heavier after conversion"""
+        log1 = WorkoutLog(user=self.user, exercise=self.exercise, repetitions=1, weight=100)
+        checker1 = PersonalRecordChecker(self.user, self.trophy, {'log': log1})
+        self.assertTrue(checker1.check())
+        self.award_pr_trophy(checker1)
+
+        # 200 lb = 90.72 kg
+        log2 = WorkoutLog(
+            user=self.user,
+            exercise=self.exercise,
+            repetitions=1,
+            weight=200,
+            weight_unit_id=WEIGHT_UNIT_LB,
+        )
+        self.assertFalse(PersonalRecordChecker(self.user, self.trophy, {'log': log2}).check())
+
+        # 225 lb = 102.06 kg
+        log3 = WorkoutLog(
+            user=self.user,
+            exercise=self.exercise,
+            repetitions=1,
+            weight=225,
+            weight_unit_id=WEIGHT_UNIT_LB,
+        )
+        self.assertTrue(PersonalRecordChecker(self.user, self.trophy, {'log': log3}).check())
+
+    def test_log_in_seconds_is_no_pr(self):
+        """A set not counted in repetitions is never a personal record"""
+        log = WorkoutLog(
+            user=self.user,
+            exercise=self.exercise,
+            repetitions=30,
+            repetitions_unit_id=REP_UNIT_SECONDS,
+            weight=20,
+        )
+        checker = PersonalRecordChecker(self.user, self.trophy, {'log': log})
+
+        self.assertFalse(checker.check())

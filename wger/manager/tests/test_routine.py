@@ -14,19 +14,29 @@
 
 # Standard Library
 import datetime
+import zoneinfo
+from decimal import Decimal
 from unittest import mock
 
 # Django
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.urls import reverse
+from django.utils import timezone
 
 # wger
 from wger.core.tests.api_base_test import ApiBaseResourceTestCase
 from wger.core.tests.base_testcase import WgerTestCase
+from wger.exercises.models import Exercise
 from wger.manager.dataclasses import WorkoutDayData
 from wger.manager.models import (
     Day,
     Label,
+    RepetitionsConfig,
+    Slot,
+    SlotEntry,
+    WeightConfig,
+    WorkoutLog,
     WorkoutSession,
 )
 from wger.manager.models.routine import Routine
@@ -169,7 +179,7 @@ class RoutineTestCase(WgerTestCase):
         """
 
         # Arrange
-        today = datetime.date.today()
+        today = timezone.localdate()
         start = today - datetime.timedelta(days=5)
         self.routine.start = start
         self.routine.end = today + datetime.timedelta(weeks=3)
@@ -288,7 +298,7 @@ class RoutineTestCase(WgerTestCase):
         """
 
         # Arrange
-        today = datetime.date.today()
+        today = timezone.localdate()
         start = today - datetime.timedelta(days=5)
 
         self.routine.start = start
@@ -301,7 +311,9 @@ class RoutineTestCase(WgerTestCase):
         WorkoutSession.objects.create(
             day=self.day1,
             routine=self.routine,
-            date=start + datetime.timedelta(days=2),
+            datetime_start=timezone.make_aware(
+                datetime.datetime.combine(start + datetime.timedelta(days=2), datetime.time())
+            ),
             user=self.routine.user,
         )
 
@@ -486,7 +498,7 @@ class RoutineTestCase(WgerTestCase):
         """
 
         # Arrange
-        today = datetime.date.today()
+        today = timezone.localdate()
         start = today - datetime.timedelta(days=10)
 
         self.routine.fit_in_week = True
@@ -531,6 +543,38 @@ class RoutineTestCase(WgerTestCase):
             self.routine.data_for_day(datetime.date(2024, 1, 7)),
             WorkoutDayData(day=self.day1, iteration=3, date=datetime.date(2024, 1, 7)),
         )
+
+    def test_data_for_day_defaults_to_the_owners_today(self):
+        """
+        The default date resolves in the owner's zone, not the active one
+        """
+        # 26 hours apart, so their calendar days differ at every time of day
+        west = timezone.localdate(timezone=zoneinfo.ZoneInfo('Etc/GMT+12'))
+        east = timezone.localdate(timezone=zoneinfo.ZoneInfo('Pacific/Kiritimati'))
+        self.assertNotEqual(west, east)
+
+        sequence = [
+            WorkoutDayData(day=None, iteration=1, date=west),
+            WorkoutDayData(day=None, iteration=1, date=east),
+        ]
+        profile = self.routine.user.userprofile
+
+        # Both directions: the active zone can agree with at most one of them
+        for zone_name, expected in (
+            ('Etc/GMT+12', sequence[0]),
+            ('Pacific/Kiritimati', sequence[1]),
+        ):
+            profile.time_zone = zone_name
+            profile.save()
+
+            routine = Routine.objects.get(pk=self.routine.pk)
+            with mock.patch.object(
+                Routine,
+                'date_sequence',
+                new_callable=mock.PropertyMock,
+                return_value=sequence,
+            ):
+                self.assertEqual(routine.data_for_day(), expected)
 
     def _date_sequence_cache_ttl(self):
         """Capture the timeout date_sequence passes to cache.set, forcing a cache miss."""
@@ -583,6 +627,9 @@ class RoutineApiTestCase(ApiBaseResourceTestCase):
         'start': '2024-03-11',
         'end': '2024-06-20',
     }
+
+    def is_shared_object(self, obj):
+        return obj.is_public
 
 
 class RoutineDateValidationTestCase(WgerTestCase):
@@ -674,3 +721,116 @@ class RoutineLogsAndStatsScopeTestCase(WgerTestCase):
         self.user_login('test')
         response = self.client.get(self.detail_url)
         self.assertEqual(response.status_code, 200)
+
+
+class RoutineDateSequenceHistoryScopeTestCase(WgerTestCase):
+    """
+    The date sequence of a public template only follows the owner's sessions
+    and logs for the owner. Other users get the sequence without any history.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.owner = User.objects.get(username='trainer2')
+
+        # Day A only advances after a logged session, the owner had one on 01-03
+        self.days_template = Routine.objects.create(
+            user=self.owner,
+            name='Days',
+            start=datetime.date(2024, 1, 1),
+            end=datetime.date(2024, 1, 6),
+            is_template=True,
+            is_public=True,
+        )
+        day_a = Day.objects.create(
+            routine=self.days_template,
+            order=1,
+            name='A',
+            need_logs_to_advance=True,
+        )
+        Day.objects.create(routine=self.days_template, order=2, name='B')
+        WorkoutSession.objects.create(
+            user=self.owner,
+            routine=self.days_template,
+            day=day_a,
+            datetime_start=datetime.datetime(2024, 1, 3, 12, 0, tzinfo=datetime.timezone.utc),
+        )
+
+        # +2.5 kg per iteration once the previous iteration reached 5 repetitions
+        self.progression_template = Routine.objects.create(
+            user=self.owner,
+            name='Progression',
+            start=datetime.date(2024, 2, 1),
+            end=datetime.date(2024, 2, 3),
+            is_template=True,
+            is_public=True,
+        )
+        day = Day.objects.create(routine=self.progression_template, order=1, name='Squat')
+        exercise = Exercise.objects.first()
+        entry = SlotEntry.objects.create(
+            slot=Slot.objects.create(day=day, order=1),
+            exercise=exercise,
+            order=1,
+        )
+        RepetitionsConfig.objects.create(slot_entry=entry, iteration=1, value=5)
+        WeightConfig.objects.create(slot_entry=entry, iteration=1, value=100)
+        WeightConfig.objects.create(
+            slot_entry=entry,
+            iteration=2,
+            value=2.5,
+            operation='+',
+            repeat=True,
+            requirements={'rules': ['repetitions']},
+        )
+        when = datetime.datetime(2024, 2, 1, 18, 0, tzinfo=datetime.timezone.utc)
+        session = WorkoutSession.objects.create(
+            user=self.owner,
+            routine=self.progression_template,
+            day=day,
+            datetime_start=when,
+        )
+        WorkoutLog.objects.create(
+            user=self.owner,
+            session=session,
+            routine=self.progression_template,
+            slot_entry=entry,
+            exercise=exercise,
+            iteration=1,
+            date=when,
+            repetitions=5,
+            repetitions_unit_id=1,
+            weight=100,
+            weight_unit_id=1,
+        )
+
+    def day_names(self, url_name: str, username: str) -> list[str]:
+        self.user_login(username)
+        response = self.client.get(reverse(url_name, kwargs={'pk': self.days_template.pk}))
+        self.assertEqual(response.status_code, 200)
+        return [entry['day']['name'] for entry in response.data]
+
+    def weights(self, url_name: str, username: str) -> list[Decimal]:
+        self.user_login(username)
+        response = self.client.get(reverse(url_name, kwargs={'pk': self.progression_template.pk}))
+        self.assertEqual(response.status_code, 200)
+        return [Decimal(str(entry['slots'][0]['sets'][0]['weight'])) for entry in response.data]
+
+    def test_days_follow_sessions_only_for_owner(self):
+        """The owner's session moves the sequence on, for other users it does not"""
+        for url_name in ('routine-date-sequence-display-mode', 'routine-date-sequence-gym-mode'):
+            with self.subTest(url_name=url_name):
+                self.assertEqual(
+                    self.day_names(url_name, 'trainer2'),
+                    ['A', 'A', 'A', 'B', 'A', 'A'],
+                )
+                self.assertEqual(self.day_names(url_name, 'test'), ['A'] * 6)
+
+    def test_progression_follows_logs_only_for_owner(self):
+        """The owner's log unlocks the progression, for other users it does not"""
+        for url_name in ('routine-date-sequence-display-mode', 'routine-date-sequence-gym-mode'):
+            with self.subTest(url_name=url_name):
+                self.assertEqual(
+                    self.weights(url_name, 'trainer2'),
+                    [Decimal(100), Decimal('102.5'), Decimal('102.5')],
+                )
+                self.assertEqual(self.weights(url_name, 'test'), [Decimal(100)] * 3)
