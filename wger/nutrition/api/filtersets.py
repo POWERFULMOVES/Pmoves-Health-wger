@@ -17,7 +17,24 @@
 import logging
 
 # Django
-from django.contrib.postgres.search import TrigramSimilarity
+from django.conf import settings
+from django.contrib.postgres.search import (
+    TrigramSimilarity,
+    TrigramStrictWordSimilarity,
+)
+from django.db.models import (
+    Case,
+    Exists,
+    F,
+    FloatField,
+    IntegerField,
+    OuterRef,
+    Q,
+    Value,
+    When,
+)
+from django.db.models.functions import Coalesce
+from django.utils.translation import gettext_lazy as _
 
 # Third Party
 from django_filters import rest_framework as filters
@@ -28,11 +45,46 @@ from wger.nutrition.models import (
     Ingredient,
     LogItem,
 )
-from wger.utils.db import is_postgres_db
+from wger.utils.db import (
+    PostgresILikeContains,
+    PostgresILikeExact,
+    PostgresILikeStartsWith,
+    is_postgres_db,
+)
 from wger.utils.language import load_language
 
 
 logger = logging.getLogger(__name__)
+
+
+def _has_literal_trigram(value: str) -> bool:
+    """Return whether a substring lookup has a guaranteed indexable trigram."""
+    consecutive = 0
+    for character in value:
+        consecutive = consecutive + 1 if character.isalnum() else 0
+        if consecutive == 3:
+            return True
+    return False
+
+
+def _rank_by_global_score() -> bool:
+    """
+    Whether search orders equally good matches by the global usage score
+
+    Off by default (INGREDIENT_SEARCH_GLOBAL_SCORE), so search keeps its previous
+    order until an instance enables it.
+    """
+    return settings.WGER_SETTINGS['INGREDIENT_SEARCH_GLOBAL_SCORE']
+
+
+def _global_score():
+    """
+    The precomputed usage score of an ingredient, 0 if it has no stats yet
+
+    IngredientStats rows are written by update_ingredient_stats_task. Until that
+    task has run, every ingredient scores 0 and the search order is unchanged.
+    """
+    return Coalesce(F('stats__score'), Value(0.0), output_field=FloatField())
 
 
 class LogItemFilterSet(filters.FilterSet):
@@ -47,10 +99,32 @@ class LogItemFilterSet(filters.FilterSet):
         }
 
 
+class IngredientOverviewFilterSet(filters.FilterSet):
+    """
+    Filters of the public HTML ingredient overview
+
+    Only what the page offers, the barcode filters of IngredientFilterSet would
+    fetch from OFF without the API throttle.
+    """
+
+    class Meta:
+        model = Ingredient
+        fields = {
+            'is_vegan': ['exact'],
+            'is_vegetarian': ['exact'],
+        }
+
+
 class IngredientFilterSet(filters.FilterSet):
     code = filters.CharFilter(method='search_barcode')
     name__search = filters.CharFilter(method='search_name_fulltext')
-    language__code = filters.CharFilter(method='search_languagecode')
+    language__code = filters.CharFilter(
+        method='search_languagecode',
+        help_text=(
+            'Filter by language code. Multiple values may be separated by commas. '
+            'Unknown codes are ignored.'
+        ),
+    )
 
     def search_barcode(self, queryset, name, value):
         """
@@ -85,22 +159,75 @@ class IngredientFilterSet(filters.FilterSet):
                 return barcode_qs
 
         if is_postgres_db():
-            # Note: this uses the default value for pg_trgm.similarity_threshold (0.3) which
-            # might be too strict (doesn't find "butter" from "buttr"). If this needs to be
-            # changed later, e.g.:
+            if not any(character.isalnum() for character in value):
+                return queryset.none()
 
-            # with connection.cursor() as cursor:
-            #     cursor.execute('SET LOCAL pg_trgm.similarity_threshold = 0.15')
+            # A trigram index cannot accelerate unrestricted one- or two-character
+            # substring patterns. Exact matching still supports valid short names.
+            if len(value) < 3:
+                exact = PostgresILikeExact(F('name'), value)
+                queryset = queryset.filter(exact)
+                if not _rank_by_global_score():
+                    return queryset.order_by('name', 'id')
+                return queryset.alias(global_score=_global_score()).order_by(
+                    '-global_score', 'name', 'id'
+                )
+
+            # 'id' breaks ties: names repeat thousands of times, and tied rows
+            # come back in any order, so LIMIT picks a different subset each time
+            exact = PostgresILikeExact(F('name'), value)
+            starts_with = PostgresILikeStartsWith(F('name'), value)
+            contains = PostgresILikeContains(F('name'), value)
+
+            candidates = Q(name__trigram_similar=value)
+            # Whole-name similarity already retrieves specific multi-word queries;
+            # the extra substring scan is useful for single terms in long names.
+            if len(value.split(maxsplit=1)) == 1 and _has_literal_trigram(value):
+                candidates |= contains
+
+            results = (
+                queryset.filter(candidates)
+                .annotate(
+                    word_similarity=TrigramStrictWordSimilarity(value, 'name'),
+                    similarity=TrigramSimilarity('name', value),
+                )
+                .annotate(
+                    match_rank=Case(
+                        When(exact, then=Value(3)),
+                        When(starts_with, then=Value(2)),
+                        When(word_similarity=1, then=Value(1)),
+                        default=Value(0),
+                        output_field=IntegerField(),
+                    ),
+                )
+            )
+            if not _rank_by_global_score():
+                return results.order_by('-match_rank', '-similarity', 'name', 'id')
 
             return (
-                queryset.filter(name__trigram_similar=value)
-                .annotate(similarity=TrigramSimilarity('name', value))
-                .order_by('-similarity', 'name')
+                results
+                # Within the exact, prefix and whole-word buckets, commonly used
+                # ingredients come first: "milk" can match thousands of rows with
+                # the same name and similarity. Fuzzy matches (bucket 0) stay
+                # ordered by similarity, so a popular but poorly matching
+                # ingredient cannot jump ahead of a close typo match.
+                .alias(
+                    global_score=Case(
+                        When(match_rank__gte=1, then=_global_score()),
+                        default=Value(0.0),
+                        output_field=FloatField(),
+                    ),
+                ).order_by('-match_rank', '-global_score', '-similarity', 'name', 'id')
             )
         else:
             # Explicit order_by('name') because the viewset strips Meta.ordering.
             # Search results are small, so sorting them is cheap.
-            return queryset.filter(name__icontains=value).order_by('name')
+            queryset = queryset.filter(name__icontains=value)
+            if not _rank_by_global_score():
+                return queryset.order_by('name', 'id')
+            return queryset.alias(global_score=_global_score()).order_by(
+                '-global_score', 'name', 'id'
+            )
 
     def search_languagecode(self, queryset, name, value):
         """
@@ -146,3 +273,33 @@ class IngredientFilterSet(filters.FilterSet):
             'license': ['exact'],
             'license_author': ['exact'],
         }
+
+
+class IngredientSearchFilterSet(IngredientFilterSet):
+    prioritize_history = filters.BooleanFilter(
+        method='rank_personal_history',
+        help_text=_(
+            'With name__search, prioritize ingredients previously logged by the authenticated '
+            'user. Defaults to false. Ignored for anonymous requests. Explicit ordering '
+            'takes precedence.'
+        ),
+    )
+
+    def rank_personal_history(self, queryset, name, value):
+        """Prepend personal diary usage while retaining the existing search ordering."""
+        if (
+            not value
+            or not self.form.cleaned_data.get('name__search')
+            or self.request is None
+            or not self.request.user.is_authenticated
+        ):
+            return queryset
+
+        history = LogItem.objects.filter(
+            ingredient_id=OuterRef('pk'),
+            plan__user=self.request.user,
+        )
+        ordering = queryset.query.order_by or ('name', 'id')
+        return queryset.alias(previously_logged=Exists(history)).order_by(
+            '-previously_logged', *ordering
+        )

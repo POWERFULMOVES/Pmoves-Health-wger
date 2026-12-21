@@ -4,12 +4,12 @@
         "model": "manager.workoutsession",
         "fields": {
             "impression": "2",
-            "time_start": "17:00:00",
+            "datetime_start": "2025-10-01T17:00:00Z",
             "routine": 1,
-            "time_end": "18:30:00",
+            "datetime_end": "2025-10-01T18:30:00Z",
             "user": 1,
-            "date": "2025-10-01",
-            "notes": "Notes come here"
+            "notes": "Notes come here",
+            "day": null
         }
     },
     {
@@ -17,12 +17,12 @@
         "model": "manager.workoutsession",
         "fields": {
             "impression": "3",
-            "time_start": "17:00:00",
+            "datetime_start": "2025-01-20T17:00:00Z",
             "routine": 1,
-            "time_end": "18:00:00",
+            "datetime_end": "2025-01-20T18:00:00Z",
             "user": 1,
-            "date": "2025-01-20",
-            "notes": "Even more notes and impressions"
+            "notes": "Even more notes and impressions",
+            "day": null
         }
     },
     {
@@ -30,12 +30,12 @@
         "model": "manager.workoutsession",
         "fields": {
             "impression": "3",
-            "time_start": "10:00:00",
+            "datetime_start": "2025-01-30T10:00:00Z",
             "routine": 2,
-            "time_end": "15:00:00",
+            "datetime_end": "2025-01-30T15:00:00Z",
             "user": 1,
-            "date": "2025-01-30",
-            "notes": "I spent the whole day in the gym"
+            "notes": "I spent the whole day in the gym",
+            "day": null
         }
     },
     {
@@ -43,12 +43,12 @@
         "model": "manager.workoutsession",
         "fields": {
             "impression": "3",
-            "time_start": "10:00:00",
+            "datetime_start": "2025-11-01T10:00:00Z",
             "routine": 3,
-            "time_end": "10:15:00",
+            "datetime_end": "2025-11-01T10:15:00Z",
             "user": 1,
-            "date": "2025-11-01",
-            "notes": "Something, something else"
+            "notes": "Something, something else",
+            "day": null
         }
     },
     {
@@ -56,12 +56,12 @@
         "model": "manager.workoutsession",
         "fields": {
             "impression": "3",
-            "time_start": "10:00:00",
+            "datetime_start": "2025-11-01T10:00:00Z",
             "routine": 3,
-            "time_end": "10:15:00",
+            "datetime_end": "2025-11-01T10:15:00Z",
             "user": 2,
-            "date": "2025-11-01",
-            "notes": "Something, something else"
+            "notes": "Something, something else",
+            "day": null
         }
     }
 ]

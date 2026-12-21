@@ -15,6 +15,9 @@
 
 # Standard Library
 import datetime
+import tempfile
+from pathlib import Path
+from unittest import mock
 from unittest.mock import (
     ANY,
     MagicMock,
@@ -22,10 +25,14 @@ from unittest.mock import (
 )
 
 # Django
+from django.conf import settings
+from django.core.management.base import CommandError
+from django.test import SimpleTestCase
 from django.utils import timezone
 
 # wger
 from wger.core.tests.base_testcase import WgerTestCase
+from wger.nutrition import tasks
 from wger.nutrition.models import Ingredient
 from wger.nutrition.sync import (
     fetch_ingredient_image,
@@ -35,7 +42,11 @@ from wger.utils.constants import (
     DOWNLOAD_INGREDIENT_OFF,
     DOWNLOAD_INGREDIENT_WGER,
 )
-from wger.utils.requests import wger_headers
+from wger.utils.requests import (
+    WgerTimeoutSession,
+    wger_headers,
+    wger_request_timeout,
+)
 
 
 mock_off_response = {
@@ -119,9 +130,16 @@ class FetchIngredientImageTestCase(WgerTestCase):
         ingredient.source_name = 'blabla'
         ingredient.save()
 
-        with self.settings(WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': 'FOO'}):
+        with self.settings(
+            WGER_SETTINGS={
+                'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_OFF,
+                'INGREDIENT_IMAGE_CHECK_INTERVAL': datetime.timedelta(days=5),
+            },
+        ):
             result = fetch_ingredient_image(1)
-            mock_logger.assert_not_called()
+
+            # The log entry proves the earlier checks were passed
+            mock_logger.assert_any_call('Fetching image for ingredient 1')
             mock_request.assert_not_called()
             self.assertIsNone(result)
 
@@ -131,15 +149,17 @@ class FetchIngredientImageTestCase(WgerTestCase):
         """
         Test that no images are fetched if the appropriate setting is not set
         """
-        ingredient = Ingredient.objects.get(pk=1)
-        ingredient.source_name = 'blabla'
-        ingredient.save()
-
-        with self.settings(WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': False}):
+        with self.settings(
+            WGER_SETTINGS={
+                'DOWNLOAD_INGREDIENTS_FROM': False,
+                'INGREDIENT_IMAGE_CHECK_INTERVAL': datetime.timedelta(days=5),
+            },
+        ):
             result = fetch_ingredient_image(1)
-            mock_logger.assert_not_called()
+
+            mock_logger.assert_any_call('No image backend configured, skipping...')
             mock_request.assert_not_called()
-            self.assertEqual(result, None)
+            self.assertIsNone(result)
 
     @patch('openfoodfacts.api.ProductResource.get', autospec=True)
     @patch('wger.nutrition.models.Image.from_json', autospec=True)
@@ -160,7 +180,6 @@ class FetchIngredientImageTestCase(WgerTestCase):
         ingredient.save()
 
         with self.settings(
-            TESTING=False,
             WGER_SETTINGS={
                 'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_OFF,
                 'INGREDIENT_IMAGE_CHECK_INTERVAL': datetime.timedelta(days=5),
@@ -196,7 +215,6 @@ class FetchIngredientImageTestCase(WgerTestCase):
         ingredient.save()
 
         with self.settings(
-            TESTING=False,
             WGER_SETTINGS={
                 'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_OFF,
                 'INGREDIENT_IMAGE_CHECK_INTERVAL': datetime.timedelta(days=5),
@@ -208,9 +226,13 @@ class FetchIngredientImageTestCase(WgerTestCase):
 
             # Assert
             mock_from_json.assert_called()
+            self.assertIsInstance(
+                mock_download_image.call_args.kwargs['session'], WgerTimeoutSession
+            )
             mock_download_image.assert_called_with(
                 'https://images.openfoodfacts.org/images/products/00975957/front_en.5.400.jpg',
                 return_struct=True,
+                session=ANY,
             )
             mock_logger.assert_any_call('Fetching image for ingredient 1')
             mock_request.assert_called_with(
@@ -247,7 +269,6 @@ class FetchIngredientImageTestCase(WgerTestCase):
         ingredient.save()
 
         with self.settings(
-            TESTING=False,
             WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_OFF},
         ):
             # Act
@@ -286,7 +307,6 @@ class FetchIngredientImageTestCase(WgerTestCase):
 
         with self.settings(
             WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_OFF},
-            TESTING=False,
         ):
             # Act
             result = fetch_ingredient_image(1)
@@ -301,6 +321,7 @@ class FetchIngredientImageTestCase(WgerTestCase):
             mock_download_image.assert_called_with(
                 'https://images.openfoodfacts.org/images/products/00975957/front_en.5.400.jpg',
                 return_struct=True,
+                session=ANY,
             )
             mock_logger.assert_any_call('Fetching image for ingredient 1')
             mock_logger.assert_any_call(
@@ -329,9 +350,7 @@ class FetchIngredientImageTestCase(WgerTestCase):
         object could probably be done better
         """
 
-        with self.settings(
-            WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_WGER}, TESTING=False
-        ):
+        with self.settings(WGER_SETTINGS={'DOWNLOAD_INGREDIENTS_FROM': DOWNLOAD_INGREDIENT_WGER}):
             # Act
             result = fetch_ingredient_image(1)
 
@@ -344,10 +363,142 @@ class FetchIngredientImageTestCase(WgerTestCase):
             mock_request.assert_any_call(
                 'https://wger.de/api/v2/ingredient-image/?ingredient__uuid=7908c204-907f-4b1e-ad4e-f482e9769ade',
                 headers=wger_headers(),
+                timeout=wger_request_timeout(),
             )
             mock_request.assert_any_call(
                 'http://localhost:8000/media/ingredients/1/188324b5-587f-42d7-9abc-d2ca64c73d45.jpg',
                 headers=wger_headers(),
+                timeout=wger_request_timeout(),
             )
             mock_from_json.assert_called()
             self.assertIsNone(result)
+
+
+class NutritionTasksTestCase(SimpleTestCase):
+    """
+    Tests that the nutrition tasks call their sync and export functions
+    """
+
+    @mock.patch('wger.nutrition.tasks.fetch_ingredient_image')
+    def test_fetch_ingredient_image_task(self, fetch):
+        """The task fetches the image of the given ingredient"""
+        tasks.fetch_ingredient_image_task(42)
+        fetch.assert_called_once_with(42)
+
+    @mock.patch('wger.nutrition.tasks.download_ingredient_images')
+    def test_fetch_all_ingredient_images_task(self, download):
+        """The task downloads the images of all ingredients"""
+        tasks.fetch_all_ingredient_images_task()
+        download.assert_called_once_with(tasks.logger.info)
+
+    @mock.patch('wger.nutrition.tasks.export_ingredient_dump')
+    def test_export_ingredients_dump_task(self, export):
+        """The task exports the ingredient dump"""
+        tasks.export_ingredients_dump_task()
+        export.assert_called_once_with(tasks.logger.info)
+
+    @mock.patch('wger.nutrition.tasks.call_command')
+    def test_sync_off_daily_delta(self, call_command):
+        """The task imports the daily Open Food Facts delta"""
+        tasks.sync_off_daily_delta()
+        call_command.assert_called_once_with('import-off-products', '--delta-updates')
+
+
+@mock.patch('wger.nutrition.tasks.sync_all_ingredients_chunked_task')
+@mock.patch('wger.nutrition.tasks.sync_ingredients_from_dump')
+@mock.patch('wger.nutrition.tasks.download_ingredient_dump')
+@mock.patch('wger.nutrition.tasks.check_min_server_version')
+class SyncIngredientsBulkOrApiTaskTestCase(SimpleTestCase):
+    """
+    Tests the choice between the bulk dump and the API sync
+    """
+
+    def make_dump(self) -> Path:
+        with tempfile.NamedTemporaryFile(suffix='.jsonl.gz', delete=False) as dump:
+            return Path(dump.name)
+
+    def test_dump_is_imported_and_removed(self, check, download, sync_dump, api_sync):
+        """An available dump is imported and deleted afterwards, the API sync is not started"""
+        dump = self.make_dump()
+        download.return_value = dump
+
+        tasks.sync_ingredients_bulk_or_api_task()
+
+        check.assert_called_once_with(settings.WGER_SETTINGS['WGER_INSTANCE'])
+        sync_dump.assert_called_once_with(tasks.logger.info, dump)
+        self.assertFalse(dump.exists())
+        api_sync.delay.assert_not_called()
+
+    def test_dump_is_removed_when_the_import_fails(self, check, download, sync_dump, api_sync):
+        """A failing import still deletes the downloaded dump"""
+        dump = self.make_dump()
+        download.return_value = dump
+        sync_dump.side_effect = ValueError('broken line')
+
+        with self.assertRaises(ValueError):
+            tasks.sync_ingredients_bulk_or_api_task()
+
+        self.assertFalse(dump.exists())
+
+    def test_missing_dump_falls_back_to_the_api(self, check, download, sync_dump, api_sync):
+        """Without a dump on the remote server the chunked API sync is queued"""
+        download.side_effect = FileNotFoundError
+
+        tasks.sync_ingredients_bulk_or_api_task()
+
+        sync_dump.assert_not_called()
+        api_sync.delay.assert_called_once_with()
+
+    def test_incompatible_server_syncs_nothing(self, check, download, sync_dump, api_sync):
+        """An incompatible remote server is logged and nothing is synced"""
+        check.side_effect = CommandError('too old')
+
+        with self.assertLogs('wger.nutrition.tasks', 'ERROR'):
+            tasks.sync_ingredients_bulk_or_api_task()
+
+        download.assert_not_called()
+        api_sync.delay.assert_not_called()
+
+
+class NutritionPeriodicTasksTestCase(SimpleTestCase):
+    """
+    Tests the registration of the periodic nutrition tasks
+    """
+
+    flags = {
+        'SYNC_INGREDIENTS_CELERY': tasks.sync_ingredients_bulk_or_api_task,
+        'EXPORT_INGREDIENTS_BULK_CELERY': tasks.export_ingredients_dump_task,
+        'SYNC_OFF_DAILY_DELTA_CELERY': tasks.sync_off_daily_delta,
+    }
+
+    def setup(self, enabled: set) -> mock.Mock:
+        sender = mock.Mock()
+        values = {flag: flag in enabled for flag in self.flags}
+        with mock.patch.dict(settings.WGER_SETTINGS, values):
+            tasks.setup_periodic_tasks(sender)
+        return sender
+
+    def test_periodic_tasks_follow_the_settings(self):
+        """Each periodic task is registered only if its setting is enabled"""
+        for flag, task in self.flags.items():
+            with self.subTest(flag=flag):
+                sender = self.setup({flag})
+                sender.add_periodic_task.assert_called_once()
+                self.assertEqual(sender.add_periodic_task.call_args.args[1].task, task.name)
+
+        self.setup(set()).add_periodic_task.assert_not_called()
+
+    def test_schedules(self):
+        """The sync runs monthly on a day every month has, the export on the 1st and 15th"""
+        sender = self.setup(set(self.flags))
+        schedules = {
+            call.args[1].task: call.args[0] for call in sender.add_periodic_task.call_args_list
+        }
+
+        sync = schedules[tasks.sync_ingredients_bulk_or_api_task.name]
+        self.assertEqual(len(sync.day_of_month), 1)
+        self.assertLessEqual(max(sync.day_of_month), 28)
+        export = schedules[tasks.export_ingredients_dump_task.name]
+        self.assertEqual(export.day_of_month, {1, 15})
+        delta = schedules[tasks.sync_off_daily_delta.name]
+        self.assertEqual(len(delta.day_of_month), 31)
