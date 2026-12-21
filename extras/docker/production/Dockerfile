@@ -47,11 +47,14 @@ COPY wger/version.py wger/__init__.py /root/src/wger/
 # which was needed when building rust dependencies for arm/v7. If we re-enable
 # the arch, we will probably need to add it again (same for demo, etc).
 # --mount=type=tmpfs,target=/root/.cargo
+# sass is pinned to the 1.x line: Dart Sass 2.0.0 (2026-12-16) removed the global
+# color functions (red(), green(), ...) that Bootstrap 5.3.x still calls, so an
+# unpinned install fails with 'Undefined operation "red(#...) > 0"'.
 RUN pip3 wheel \
       --no-cache-dir \
       --wheel-dir /wheels \
       --group docker . \
-    && npm install -g sass
+    && npm install -g sass@1.109.0
 
 # Fetch the JS and CSS files.
 # For the react-components npm package, we fetch it manually, extract it and move
