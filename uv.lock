@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -1330,6 +1330,15 @@ wheels = [
 ]
 
 [[package]]
+name = "nats-py"
+version = "2.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ad/81/bb848a2b1a78e65be0a1127c6b3554fb3dffd9106111a21f7a466ef032a6/nats_py-2.17.0.tar.gz", hash = "sha256:d231b0915567777e283b3553dbe6b35df450c9ffaba65c8a6ca11e6a622bcc07", size = 83960, upload-time = "2026-11-17T14:09:21.97Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/5a/dbc821dce27cf8f322f36fc99ad2b5c61d37f0b6a96604077aae892ccffb/nats_py-2.17.0-py3-none-any.whl", hash = "sha256:fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e", size = 97786, upload-time = "2026-11-17T14:09:20.486Z" },
+]
+
+[[package]]
 name = "nh3"
 version = "0.3.7"
 source = { registry = "https://pypi.org/simple" }
@@ -2265,6 +2274,7 @@ dependencies = [
     { name = "lingua-language-detector" },
     { name = "markdown-it-py" },
     { name = "markdownify" },
+    { name = "nats-py" },
     { name = "nh3" },
     { name = "openfoodfacts" },
     { name = "packaging" },
@@ -2322,6 +2332,7 @@ requires-dist = [
     { name = "lingua-language-detector", specifier = "~=2.2.0" },
     { name = "markdown-it-py", specifier = "~=4.2" },
     { name = "markdownify", specifier = "~=1.2" },
+    { name = "nats-py", specifier = ">=2.7.0" },
     { name = "nh3", specifier = "~=0.3" },
     { name = "openfoodfacts", specifier = "~=5.4.0" },
     { name = "packaging", specifier = "~=26.2" },
