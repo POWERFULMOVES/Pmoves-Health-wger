@@ -16,10 +16,10 @@ from unittest import mock
 
 # Django
 from django.contrib.auth.models import User
-from django.test import TestCase
 from django.utils import timezone
 
 # wger
+from wger.core.tests.base_testcase import WgerTestCase
 from wger.manager.models import WorkoutSession
 from wger.measurements.models import (
     Category,
@@ -27,9 +27,11 @@ from wger.measurements.models import (
 )
 
 
-class SignalHandlersAgainstModelsTest(TestCase):
+class SignalHandlersAgainstModelsTest(WgerTestCase):
     def setUp(self):
-        self.user = User.objects.create_user('pmoves-signals', password='unused-test-password')
+        super().setUp()
+        # A fixture user, so the profile's language foreign keys resolve
+        self.user = User.objects.get(username='test')
 
     def test_signals_module_imports(self):
         # ObservabilityConfig.ready() imports this unconditionally; a dangling
@@ -62,12 +64,17 @@ class SignalHandlersAgainstModelsTest(TestCase):
         self.assertTrue(kwargs['metadata']['in_progress'])
 
     def test_body_weight_measurement_publishes_weight_in_kg(self):
-        category = Category.get_or_create_body_weight(self.user, unit='lb')
+        # The user's body weight category already exists (kg); the entry
+        # carries its own unit, which is the case the handler must convert
+        category = Category.get_or_create_body_weight(self.user, unit='kg')
         with mock.patch(
             'wger.observability.signals.sync_publish_metric_update', return_value=True
         ) as publish:
             Measurement.objects.create(
-                category=category, date=timezone.now(), value=Decimal('176.37')
+                category=category,
+                date=timezone.now(),
+                value=Decimal('176.37'),
+                extra_data={'unit': 'lb'},
             )
 
         weight_calls = [c for c in publish.call_args_list if c.kwargs['metric_type'] == 'weight']
